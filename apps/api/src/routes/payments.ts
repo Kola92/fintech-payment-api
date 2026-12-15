@@ -3,13 +3,19 @@ import {
   createPayment,
   getPaymentById,
   listPayments,
+  IdempotencyConflictError,
+  IdempotencyInFlightError,
 } from '@fintech/shared';
 
 export async function paymentRoutes(app: FastifyInstance) {
   // POST /api/v1/payments
   app.post('/payments', {
     schema: {
-      description: 'Create a new payment. Requires an idempotency key.',
+      description:
+        'Create a new payment. Requires an idempotency key. Resending the same key ' +
+        'with the same body returns the original payment (Idempotent-Replayed: true). ' +
+        'The same key with a different body returns 422. A duplicate sent while the ' +
+        'first request is still running returns 409.',
       tags: ['Payments'],
       headers: {
         type: 'object',
@@ -42,6 +48,8 @@ export async function paymentRoutes(app: FastifyInstance) {
       response: {
         201: { $ref: 'Payment#' },
         400: { $ref: 'Error#' },
+        409: { $ref: 'Error#' },
+        422: { $ref: 'Error#' },
       },
     },
   }, async (request, reply) => {
@@ -62,15 +70,41 @@ export async function paymentRoutes(app: FastifyInstance) {
       metadata?: Record<string, unknown>;
     };
 
-    const payment = await createPayment({
-      idempotency_key: idempotencyKey,
-      amount: body.amount,
-      currency: body.currency,
-      description: body.description,
-      metadata: body.metadata,
-    });
+    try {
+      const { payment, replayed } = await createPayment({
+        idempotency_key: idempotencyKey,
+        amount: body.amount,
+        currency: body.currency,
+        description: body.description,
+        metadata: body.metadata,
+      });
 
-    return reply.status(201).send(payment);
+      // A replay returns the same status as the original response, flagged
+      // so the client can tell it got a stored result, not a new payment
+      if (replayed) {
+        reply.header('Idempotent-Replayed', 'true');
+      }
+
+      return reply.status(201).send(payment);
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        return reply.status(422).send({
+          statusCode: 422,
+          error: 'Unprocessable Entity',
+          message: err.message,
+        });
+      }
+
+      if (err instanceof IdempotencyInFlightError) {
+        return reply.status(409).header('Retry-After', '1').send({
+          statusCode: 409,
+          error: 'Conflict',
+          message: err.message,
+        });
+      }
+
+      throw err;
+    }
   });
 
   // GET /api/v1/payments
