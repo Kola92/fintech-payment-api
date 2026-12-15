@@ -112,6 +112,16 @@ npm run dev:worker
 API available at `http://localhost:3000`
 Swagger UI at `http://localhost:3000/docs`
 
+### Testing idempotency
+
+With the API running (terminal 1 above), run in another terminal:
+
+```bash
+npm run test:idempotency
+```
+
+It reads `API_KEY`, `DATABASE_URL` and `REDIS_URL` from `.env`, sends real requests to `http://localhost:3000` (set `API_URL` to test elsewhere), and checks replays, 422 on a changed body, 409 while a request is in flight, ten concurrent duplicates, and retries after the Redis entry expires. Every test uses a fresh key, so it only adds a few test payments to your dev database.
+
 ---
 
 ## API reference
