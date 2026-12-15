@@ -39,8 +39,18 @@ curl https://fintechapi-production-f9a7.up.railway.app/health
 ### Key patterns
 
 **Idempotency** — Every payment endpoint requires an `x-idempotency-key`
-header. Redis `SET NX EX` provides sub-millisecond deduplication on the hot
-path. PostgreSQL `UNIQUE` index is the correctness guarantee if Redis misses.
+header. Each key is stored with a SHA-256 hash of the request body, so a
+retry and a conflicting request are told apart:
+
+| Same key, then... | Response |
+|---|---|
+| Same body (a retry) | `201` with the original payment and `Idempotent-Replayed: true` |
+| Different body, e.g. a new amount | `422`, nothing is created |
+| Sent while the first request is still running | `409` with `Retry-After: 1` |
+
+Redis `SET NX EX` claims the key while a request runs and caches the result
+for 24 hours. The PostgreSQL `UNIQUE` index stays the correctness guarantee:
+a retry after the cache expires is checked against the stored payment.
 
 **Atomic transactions** — Payment creation and webhook delivery record
 insertion happen inside a single PostgreSQL transaction. Either both commit
@@ -101,6 +111,16 @@ npm run dev:worker
 
 API available at `http://localhost:3000`
 Swagger UI at `http://localhost:3000/docs`
+
+### Testing idempotency
+
+With the API running (terminal 1 above), run in another terminal:
+
+```bash
+npm run test:idempotency
+```
+
+It reads `API_KEY`, `DATABASE_URL` and `REDIS_URL` from `.env`, sends real requests to `http://localhost:3000` (set `API_URL` to test elsewhere), and checks replays, 422 on a changed body, 409 while a request is in flight, ten concurrent duplicates, and retries after the Redis entry expires. Every test uses a fresh key, so it only adds a few test payments to your dev database.
 
 ---
 
@@ -168,6 +188,7 @@ See [docs/DECISIONS.md](docs/DECISIONS.md) for full ADR log covering:
 - Why Fastify over Express
 - Why raw SQL over an ORM
 - Why Redis for idempotency (not PostgreSQL)
+- How a retry is told apart from a conflicting request on the same key
 - Why enqueue after commit (not inside the transaction)
 - Why shared queue definitions prevent silent failures
 - A Railway build-cache incident during deployment and how it was diagnosed

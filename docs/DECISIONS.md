@@ -276,3 +276,50 @@ finally appeared in the log, and the deployment succeeded.
 - If this recurs on a future deploy, escalate to Railway support with this
   ADR and the associated build logs as evidence, rather than re-debugging
   from scratch.
+
+
+---
+
+## ADR-013: Request hash on idempotency keys, 422 on mismatch, 409 while in flight
+
+**Decision:** Store a SHA-256 hash of the normalised request body (amount,
+currency, description, metadata, with object keys sorted) alongside each
+idempotency key. Replay the stored payment only when the hash matches.
+Return `422` when the same key arrives with a different body, and `409` when
+a duplicate arrives while the first request still holds the key.
+
+**Problem solved:** Before this, any request with a known key got the first
+payment back, whatever its body said. A client that reused a key for a
+different amount received a success response for a payment it never asked
+for, and its bug stayed hidden. Two concurrent requests with the same key
+both missed the Redis cache, both inserted, and the loser hit the `UNIQUE`
+index and came back as an unhandled `500`. Thanks to Nicholas Idoko for
+raising the retry versus conflicting-request distinction on the Medium
+article.
+
+**How it works:**
+1. Hash the request. Defaults are applied first, so an omitted currency and
+   an explicit `NGN` hash the same.
+2. Cached result in Redis: replay if the hash matches (`Idempotent-Replayed:
+   true`), otherwise `422`.
+3. No cached result: claim the key with `SET NX EX` (30 s) holding a random
+   token. If another request holds it, re-check the cache once, then `409`
+   with `Retry-After: 1`.
+4. Insert as before. On a `UNIQUE` violation (cache expired after 24 h, or
+   lost), load the stored payment, hash its own fields and apply the same
+   replay-or-`422` rule.
+5. Release the claim with a compare-and-delete Lua script, so an expired
+   claim taken over by another request is never deleted by mistake.
+
+**Trade-off:** One extra Redis round trip (`SET NX`) per new payment, and a
+second key per in-flight request. The hash is derived from stored columns on
+the database path, so no migration was needed, but it means only those
+fields define "the same request". Cache entries written before this change
+hold a bare payment; they are read by deriving the hash from that payment
+until they expire.
+
+**What breaks if changed:** Drop the hash and a reused key silently returns
+the wrong payment again. Drop the claim and concurrent duplicates go back to
+racing the `UNIQUE` index. Hash the raw body instead of the normalised one
+and a retry that reorders metadata keys, or omits the default currency,
+would be rejected as a conflict.
